@@ -44,5 +44,7 @@ mod recursive_arity4_mmcs;
 mod test_lookups;
 #[path = "../zk_aggregation.rs"]
 mod zk_aggregation;
+#[path = "../zk_hiding_batch_pow.rs"]
+mod zk_hiding_batch_pow;
 #[path = "../zk_hiding_mmcs.rs"]
 mod zk_hiding_mmcs;

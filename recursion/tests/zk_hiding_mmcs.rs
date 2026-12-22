@@ -73,10 +73,10 @@ type HidingChallengeMmcs = ExtensionMmcs<F, Challenge, HidingValMmcs>;
 type MyConfig = StarkConfig<TwoAdicFriPcs<F, Dft, MyMmcs, ChallengeMmcs>, Challenge, Challenger>;
 
 type MyPcsZk = HidingFriPcs<F, Dft, HidingValMmcs, HidingChallengeMmcs, Rng>;
-type MyConfigZk = StarkConfig<MyPcsZk, Challenge, Challenger>;
+pub(super) type MyConfigZk = StarkConfig<MyPcsZk, Challenge, Challenger>;
 
 type RecHidingValMmcs = RecValHidingMmcs<F, DIGEST_ELEMS, SALT_ELEMS, MyHash, MyCompress, Rng>;
-type InnerFriZk = HidingFriProofTargets<
+pub(super) type InnerFriZk = HidingFriProofTargets<
     F,
     Challenge,
     RecExtensionValMmcs<F, Challenge, DIGEST_ELEMS, RecHidingValMmcs>,
@@ -85,7 +85,7 @@ type InnerFriZk = HidingFriProofTargets<
 >;
 
 #[derive(Clone, Copy)]
-struct AddAir;
+pub(super) struct AddAir;
 
 impl<Val: Field> BaseAir<Val> for AddAir {
     fn width(&self) -> usize {
@@ -104,7 +104,7 @@ where
     }
 }
 
-fn generate_add_trace<Val: Field>(rows: usize) -> RowMajorMatrix<Val> {
+pub(super) fn generate_add_trace<Val: Field>(rows: usize) -> RowMajorMatrix<Val> {
     let width = 3;
     let mut values = Val::zero_vec(rows * width);
     for row in 0..rows {
@@ -241,6 +241,107 @@ fn prove_and_verify_outer_trace(
     result
 }
 
+/// A salted `HidingFriPcs` at the test FRI parameters, grinding `batch_pow_bits` in the batch
+/// phase, and the in-circuit verifier parameters that match it.
+pub(super) fn salted_hiding_pcs(
+    batch_pow_bits: usize,
+    salt_seed: u64,
+    random_codeword_seed: u64,
+) -> (MyPcsZk, FriVerifierParams) {
+    let perm = default_koalabear_poseidon2_16();
+    let hash = MyHash::new(perm.clone());
+    let compress = MyCompress::new(perm);
+    let val_mmcs = HidingValMmcs::new(hash, compress, 0, StdRng::seed_from_u64(salt_seed));
+    let challenge_mmcs = HidingChallengeMmcs::new(val_mmcs.clone());
+    let fri_params = FriParameters {
+        batch_proof_of_work_bits: batch_pow_bits,
+        ..FriParameters::new_testing(challenge_mmcs, 0)
+    };
+    // Enable in-circuit MMCS verification so the salted hiding leaves are actually checked.
+    let fri_verifier_params = FriVerifierParams::with_mmcs(
+        fri_params.log_blowup,
+        fri_params.log_final_poly_len,
+        fri_params.max_log_arity,
+        fri_params.commit_proof_of_work_bits,
+        fri_params.query_proof_of_work_bits,
+        fri_params.num_queries,
+        Poseidon2Config::KOALA_BEAR_D4_W16,
+    )
+    .try_with_batch_pow_bits(batch_pow_bits)
+    .unwrap();
+    let pcs = MyPcsZk::new(
+        Dft::default(),
+        val_mmcs,
+        fri_params,
+        4,
+        StdRng::seed_from_u64(random_codeword_seed),
+    );
+    (pcs, fri_verifier_params)
+}
+
+/// Restores the per-query salted Merkle paths of `proof` for the in-circuit MMCS gadget.
+///
+/// The transcript is replayed as the verifier drives it, bound to `batch_pow_bits`, except that
+/// the batch witness is checked at `batch_witness_bits`, so a test can restore the paths of a
+/// proof whose witness is short.
+pub(super) fn restore_salted_query_paths(
+    config: &MyConfigZk,
+    proof: &p3_batch_stark::BatchProof<MyConfigZk>,
+    pvs: &[Vec<F>],
+    common: &p3_batch_stark::CommonData<MyConfigZk>,
+    batch_pow_bits: usize,
+    batch_witness_bits: usize,
+) -> Vec<p3_recursion::pcs::FriQueryPaths<F, DIGEST_ELEMS>> {
+    let OpeningTranscript {
+        mut challenger,
+        mut commitments_with_opening_points,
+    } = replay_batch_stark_transcript(&[AddAir], config, proof, pvs, common, &LogUpGadget::new())
+        .expect("the proof's transcript replays")
+        .0;
+    merge_hiding_random_openings::<MyConfigZk>(
+        &mut commitments_with_opening_points,
+        &proof.opening_proof.0,
+    )
+    .expect("the random openings match the public ones");
+    observe_opened_values::<MyConfigZk>(
+        &mut challenger,
+        &commitments_with_opening_points,
+        batch_pow_bits,
+    );
+    let claims: Vec<_> = commitments_with_opening_points
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect();
+
+    let restore_perm = default_koalabear_poseidon2_16();
+    let restore_hiding_mmcs = HidingValMmcs::new(
+        MyHash::new(restore_perm.clone()),
+        MyCompress::new(restore_perm.clone()),
+        0,
+        StdRng::seed_from_u64(33),
+    );
+    let restore_tree = MyMmcs::new(
+        MyHash::new(restore_perm.clone()),
+        MyCompress::new(restore_perm),
+        0,
+    );
+    let restore_fri_params = FriParameters {
+        batch_proof_of_work_bits: batch_witness_bits,
+        ..FriParameters::new_testing(HidingChallengeMmcs::new(restore_hiding_mmcs.clone()), 0)
+    };
+    restore_hiding_fri_query_paths(
+        &restore_fri_params,
+        &restore_hiding_mmcs,
+        &restore_tree,
+        &restore_tree,
+        &proof.opening_proof.1,
+        &mut challenger,
+        &claims,
+    )
+    .expect("the proof's salted Merkle paths restore")
+}
+
 /// End-to-end recursive verification of a ZK proof committed with hiding MMCSs.
 ///
 /// Proves an `AddAir` statement with `HidingFriPcs` + `MerkleTreeHidingMmcs`, builds and
@@ -254,13 +355,7 @@ fn test_batch_verifier_hiding_mmcs() -> Result<(), VerificationError> {
 
     // --- Step 1: Prove the AddAir with HidingFriPcs + hiding MMCSs ---
     let perm = default_koalabear_poseidon2_16();
-    let hash = MyHash::new(perm.clone());
-    let compress = MyCompress::new(perm.clone());
-    let val_mmcs = HidingValMmcs::new(hash, compress, 0, StdRng::seed_from_u64(11));
-    let challenge_mmcs = HidingChallengeMmcs::new(val_mmcs.clone());
-    let dft = Dft::default();
-    let fri_params = FriParameters::new_testing(challenge_mmcs, 0);
-    let pcs_proving = MyPcsZk::new(dft, val_mmcs, fri_params, 4, StdRng::seed_from_u64(1));
+    let (pcs_proving, _) = salted_hiding_pcs(0, 11, 1);
     let challenger_proving = Challenger::new(perm);
     let config_proving = MyConfigZk::new(pcs_proving, challenger_proving);
 
@@ -288,23 +383,7 @@ fn test_batch_verifier_hiding_mmcs() -> Result<(), VerificationError> {
 
     // --- Step 2: Build the recursive verification circuit ---
     let perm2 = default_koalabear_poseidon2_16();
-    let hash2 = MyHash::new(perm2.clone());
-    let compress2 = MyCompress::new(perm2.clone());
-    let val_mmcs2 = HidingValMmcs::new(hash2, compress2, 0, StdRng::seed_from_u64(22));
-    let challenge_mmcs2 = HidingChallengeMmcs::new(val_mmcs2.clone());
-    let dft2 = Dft::default();
-    let fri_params2 = FriParameters::new_testing(challenge_mmcs2, 0);
-    // Enable in-circuit MMCS verification so the salted hiding leaves are actually checked.
-    let fri_verifier_params = FriVerifierParams::with_mmcs(
-        fri_params2.log_blowup,
-        fri_params2.log_final_poly_len,
-        fri_params2.max_log_arity,
-        fri_params2.commit_proof_of_work_bits,
-        fri_params2.query_proof_of_work_bits,
-        fri_params2.num_queries,
-        Poseidon2Config::KOALA_BEAR_D4_W16,
-    );
-    let pcs_verif = MyPcsZk::new(dft2, val_mmcs2, fri_params2, 4, StdRng::seed_from_u64(2));
+    let (pcs_verif, fri_verifier_params) = salted_hiding_pcs(0, 22, 2);
     let challenger_verif = Challenger::new(perm2.clone());
     let config = MyConfigZk::new(pcs_verif, challenger_verif);
 
@@ -357,61 +436,13 @@ fn test_batch_verifier_hiding_mmcs() -> Result<(), VerificationError> {
     // inputs (set above), while the sibling digests are MMCS private data set here. Restoring
     // them means re-salting each leaf exactly as the hiding tree committed it, and that needs the
     // plain tree the hiding wrapper is built over — which a `MerkleTreeHidingMmcs` does not
-    // expose, so it is rebuilt here from the same hasher, compression function and cap height.
+    // expose, so `restore_salted_query_paths` rebuilds it from the same hasher, compression
+    // function and cap height.
     assert!(
         !mmcs_op_ids.is_empty(),
         "hiding MMCS test must exercise Merkle openings"
     );
-    let OpeningTranscript {
-        mut challenger,
-        mut commitments_with_opening_points,
-    } = replay_batch_stark_transcript(
-        &[air],
-        &config,
-        &batch_stark_proof,
-        &pvs,
-        common,
-        &lookup_gadget,
-    )
-    .expect("the proof's transcript replays")
-    .0;
-    merge_hiding_random_openings::<MyConfigZk>(
-        &mut commitments_with_opening_points,
-        &batch_stark_proof.opening_proof.0,
-    )
-    .expect("the random openings match the public ones");
-    // The test FRI parameters (`FriParameters::new_testing`) grind no batch phase.
-    observe_opened_values::<MyConfigZk>(&mut challenger, &commitments_with_opening_points, 0);
-    let claims: Vec<_> = commitments_with_opening_points
-        .iter()
-        .cloned()
-        .map(Into::into)
-        .collect();
-
-    let restore_perm = default_koalabear_poseidon2_16();
-    let restore_hiding_mmcs = HidingValMmcs::new(
-        MyHash::new(restore_perm.clone()),
-        MyCompress::new(restore_perm.clone()),
-        0,
-        StdRng::seed_from_u64(33),
-    );
-    let restore_tree = MyMmcs::new(
-        MyHash::new(restore_perm.clone()),
-        MyCompress::new(restore_perm),
-        0,
-    );
-    let restore_fri_params =
-        FriParameters::new_testing(HidingChallengeMmcs::new(restore_hiding_mmcs.clone()), 0);
-    let query_paths = restore_hiding_fri_query_paths(
-        &restore_fri_params,
-        &restore_hiding_mmcs,
-        &restore_tree,
-        &restore_tree,
-        &batch_stark_proof.opening_proof.1,
-        &mut challenger,
-        &claims,
-    )
-    .expect("an honest proof's salted Merkle paths restore");
+    let query_paths = restore_salted_query_paths(&config, &batch_stark_proof, &pvs, common, 0, 0);
     set_fri_mmcs_private_data::<F, Challenge, DIGEST_ELEMS>(
         &mut verification_runner,
         &mmcs_op_ids,
