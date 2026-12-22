@@ -87,7 +87,7 @@ struct CountingPcs<P> {
     inner: P,
     preprocessing_commits: Arc<AtomicUsize>,
     #[cfg(feature = "parallel")]
-    quotient_worker_expectation: Option<(usize, Option<&'static str>, Arc<AtomicUsize>)>,
+    quotient_worker_expectation: Option<(usize, Arc<AtomicUsize>)>,
 }
 
 impl<P> CountingPcs<P> {
@@ -105,13 +105,9 @@ impl<P> CountingPcs<P> {
     }
 
     #[cfg(feature = "parallel")]
-    fn expect_quotient_workers(
-        mut self,
-        workers: usize,
-        span_name: Option<&'static str>,
-    ) -> (Self, Arc<AtomicUsize>) {
+    fn expect_quotient_workers(mut self, workers: usize) -> (Self, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        self.quotient_worker_expectation = Some((workers, span_name, calls.clone()));
+        self.quotient_worker_expectation = Some((workers, calls.clone()));
         (self, calls)
     }
 }
@@ -122,11 +118,11 @@ fn assert_test_tracing_context(span_name: &str) {
 
     let current_id = tracing::Span::current()
         .id()
-        .expect("quotient generation must have an active tracing span");
+        .expect("the caller must have an active tracing span");
     tracing::dispatcher::get_default(|dispatch| {
         let registry = dispatch
             .downcast_ref::<tracing_subscriber::Registry>()
-            .expect("quotient generation must use the caller's tracing subscriber");
+            .expect("the caller must still use its own tracing subscriber");
         let current_span = registry
             .span(&current_id)
             .expect("current span must be present in the caller's registry");
@@ -250,15 +246,12 @@ where
     ) -> Result<Vec<RowMajorMatrix<DomainVal<P, ChallengeField, Challenger>>>, Self::ProverError>
     {
         #[cfg(feature = "parallel")]
-        if let Some((workers, span_name, calls)) = &self.quotient_worker_expectation {
+        if let Some((workers, calls)) = &self.quotient_worker_expectation {
             assert_eq!(
                 rayon::current_num_threads(),
                 *workers,
                 "quotient generation ran in the wrong worker pool"
             );
-            if let Some(span_name) = span_name {
-                assert_test_tracing_context(span_name);
-            }
             calls.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.get_quotient_ldes(evaluations, num_chunks)
@@ -445,12 +438,42 @@ fn default_table_prover_source_declaration_preserves_custom_identity() {
     );
 }
 
+/// Runs `body` on its own thread and fails the test if it has not finished within 120 s, so a
+/// deadlock is reported as one instead of hanging the whole test run. A panic in `body` fails
+/// the test with its own message.
+fn fail_on_hang(body: impl FnOnce() + Send + 'static) {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    let (done, finished) = channel();
+    let worker = std::thread::spawn(move || {
+        body();
+        // After a timeout the receiver is gone; a late finish must not add a second panic.
+        let _ = done.send(());
+    });
+
+    match finished.recv_timeout(Duration::from_secs(120)) {
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("hiding proving did not finish: suspected deadlock")
+        }
+        // A disconnect means the body panicked before reporting; joining re-raises that panic
+        // so it fails the test with its own message.
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}
+
 #[test]
 fn hiding_trusted_preparation_reuses_one_salted_setup_with_fresh_proof_randomness() {
-    if p3_maybe_rayon::PARALLEL_ENABLED && !cfg!(feature = "parallel") {
-        return;
-    }
+    fail_on_hang(
+        hiding_trusted_preparation_reuses_one_salted_setup_with_fresh_proof_randomness_body,
+    );
+}
 
+fn hiding_trusted_preparation_reuses_one_salted_setup_with_fresh_proof_randomness_body() {
     const SALT_ELEMS: usize = 4;
     type HidingValMmcs = MerkleTreeHidingMmcs<
         <KoalaBear as p3_field::Field>::Packing,
@@ -525,22 +548,53 @@ fn hiding_trusted_preparation_reuses_one_salted_setup_with_fresh_proof_randomnes
 }
 
 #[cfg(feature = "parallel")]
+type SaltedHidingValMmcs = MerkleTreeHidingMmcs<
+    <KoalaBear as p3_field::Field>::Packing,
+    <KoalaBear as p3_field::Field>::Packing,
+    MyHash,
+    MyCompress,
+    StdRng,
+    2,
+    DIGEST_ELEMS,
+    4,
+>;
+#[cfg(feature = "parallel")]
+type SaltedHidingPcs = HidingFriPcs<
+    KoalaBear,
+    Dft,
+    SaltedHidingValMmcs,
+    ExtensionMmcs<KoalaBear, Challenge, SaltedHidingValMmcs>,
+    StdRng,
+>;
+
+#[cfg(feature = "parallel")]
+fn salted_hiding_pcs() -> SaltedHidingPcs {
+    let permutation = default_koalabear_poseidon2_16();
+    let value_mmcs = SaltedHidingValMmcs::new(
+        MyHash::new(permutation.clone()),
+        MyCompress::new(permutation),
+        0,
+        StdRng::seed_from_u64(11),
+    );
+    let fri_params = FriParameters::new_testing(ExtensionMmcs::new(value_mmcs.clone()), 0);
+    SaltedHidingPcs::new(
+        Dft::default(),
+        value_mmcs,
+        fri_params,
+        4,
+        StdRng::seed_from_u64(7),
+    )
+}
+
+#[cfg(feature = "parallel")]
 #[test]
-fn hiding_proof_quotients_use_single_worker_pool_inside_parallel_caller() {
-    const SALT_ELEMS: usize = 4;
-    type HidingValMmcs = MerkleTreeHidingMmcs<
-        <KoalaBear as p3_field::Field>::Packing,
-        <KoalaBear as p3_field::Field>::Packing,
-        MyHash,
-        MyCompress,
-        StdRng,
-        2,
-        DIGEST_ELEMS,
-        SALT_ELEMS,
-    >;
-    type HidingChallengeMmcs = ExtensionMmcs<KoalaBear, Challenge, HidingValMmcs>;
-    type HidingPcs = HidingFriPcs<KoalaBear, Dft, HidingValMmcs, HidingChallengeMmcs, StdRng>;
-    type HidingConfig = StarkConfig<CountingPcs<HidingPcs>, Challenge, Challenger>;
+fn hiding_proof_quotients_keep_parallel_caller_pool() {
+    fail_on_hang(hiding_proof_quotients_keep_parallel_caller_pool_body);
+}
+
+#[cfg(feature = "parallel")]
+fn hiding_proof_quotients_keep_parallel_caller_pool_body() {
+    type HidingConfig = StarkConfig<CountingPcs<SaltedHidingPcs>, Challenge, Challenger>;
 
     let caller_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
@@ -554,23 +608,11 @@ fn hiding_proof_quotients_use_single_worker_pool_inside_parallel_caller() {
             assert_eq!(rayon::current_num_threads(), 2);
 
             let permutation = default_koalabear_poseidon2_16();
-            let value_mmcs = HidingValMmcs::new(
-                MyHash::new(permutation.clone()),
-                MyCompress::new(permutation.clone()),
-                0,
-                StdRng::seed_from_u64(11),
-            );
-            let fri_params =
-                FriParameters::new_testing(HidingChallengeMmcs::new(value_mmcs.clone()), 0);
-            let pcs = HidingPcs::new(
-                Dft::default(),
-                value_mmcs,
-                fri_params,
-                4,
-                StdRng::seed_from_u64(7),
-            );
-            let (pcs, preprocessing_commits) = CountingPcs::new(pcs);
-            let (pcs, quotient_calls) = pcs.expect_quotient_workers(1, Some("hiding_caller"));
+            let (pcs, preprocessing_commits) = CountingPcs::new(salted_hiding_pcs());
+            // Quotients run on Rayon workers, which inherit neither the caller's tracing
+            // subscriber nor its span (both are thread-local), so the span can only be
+            // checked on the calling thread.
+            let (pcs, quotient_calls) = pcs.expect_quotient_workers(2);
             let config = HidingConfig::new(pcs, Challenger::new(permutation));
 
             let mut builder = CircuitBuilder::<KoalaBear>::new();
@@ -617,7 +659,7 @@ fn non_hiding_proof_quotients_keep_parallel_caller_pool() {
         let fri_params = FriParameters::new_testing(ChallengeMmcs::new(value_mmcs.clone()), 0);
         let pcs = MyPcs::new(Dft::default(), value_mmcs, fri_params);
         let (pcs, _) = CountingPcs::new(pcs);
-        let (pcs, quotient_calls) = pcs.expect_quotient_workers(2, None);
+        let (pcs, quotient_calls) = pcs.expect_quotient_workers(2);
         let config = PlainConfig::new(pcs, Challenger::new(permutation));
 
         let mut builder = CircuitBuilder::<KoalaBear>::new();
@@ -637,58 +679,41 @@ fn non_hiding_proof_quotients_keep_parallel_caller_pool() {
     });
 }
 
-#[cfg(not(feature = "parallel"))]
+/// If hiding proving deadlocked, a test would hang instead of failing. This runs salted hiding
+/// circuit proofs on a multi-worker pool under a watchdog, so a hang is reported as one.
+#[cfg(feature = "parallel")]
 #[test]
-fn unified_parallel_backend_rejects_hiding_before_preprocessing_commit() {
-    if !p3_maybe_rayon::PARALLEL_ENABLED {
-        return;
-    }
+fn hiding_circuit_proofs_finish_on_a_parallel_pool() {
+    type HidingConfig = StarkConfig<SaltedHidingPcs, Challenge, Challenger>;
 
-    const SALT_ELEMS: usize = 4;
-    type HidingValMmcs = MerkleTreeHidingMmcs<
-        <KoalaBear as p3_field::Field>::Packing,
-        <KoalaBear as p3_field::Field>::Packing,
-        MyHash,
-        MyCompress,
-        StdRng,
-        2,
-        DIGEST_ELEMS,
-        SALT_ELEMS,
-    >;
-    type HidingChallengeMmcs = ExtensionMmcs<KoalaBear, Challenge, HidingValMmcs>;
-    type HidingPcs = HidingFriPcs<KoalaBear, Dft, HidingValMmcs, HidingChallengeMmcs, StdRng>;
-    type HidingConfig = StarkConfig<CountingPcs<HidingPcs>, Challenge, Challenger>;
-
-    let permutation = default_koalabear_poseidon2_16();
-    let value_mmcs = HidingValMmcs::new(
-        MyHash::new(permutation.clone()),
-        MyCompress::new(permutation.clone()),
-        0,
-        StdRng::seed_from_u64(11),
-    );
-    let fri_params = FriParameters::new_testing(HidingChallengeMmcs::new(value_mmcs.clone()), 0);
-    let pcs = HidingPcs::new(
-        Dft::default(),
-        value_mmcs,
-        fri_params,
-        4,
-        StdRng::seed_from_u64(7),
-    );
-    let (pcs, preprocessing_commits) = CountingPcs::new(pcs);
-    let config = HidingConfig::new(pcs, Challenger::new(permutation));
-
-    let mut builder = CircuitBuilder::<KoalaBear>::new();
-    let _ = builder.define_const(KoalaBear::TWO);
-    let circuit = builder.build().unwrap();
-    let prepared = BatchStarkProver::new(config)
-        .with_table_packing(TablePacking::new(4, 4).with_min_trace_height(32))
-        .prepare_circuit::<KoalaBear, 1>(&circuit, &[], &[], ConstraintProfile::Standard);
-    assert!(matches!(
-        prepared,
-        Err(BatchStarkProverError::Prove(message))
-            if message.contains("p3-circuit-prover/parallel")
-    ));
-    assert_eq!(preprocessing_commits.load(Ordering::SeqCst), 0);
+    fail_on_hang(|| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let config = HidingConfig::new(
+                salted_hiding_pcs(),
+                Challenger::new(default_koalabear_poseidon2_16()),
+            );
+            let mut builder = CircuitBuilder::<KoalaBear>::new();
+            let _ = builder.define_const(KoalaBear::TWO);
+            let circuit = builder.build().unwrap();
+            let traces = circuit.runner().run().unwrap();
+            let prepared = BatchStarkProver::new(config)
+                .with_table_packing(TablePacking::new(4, 4).with_min_trace_height(32))
+                .prepare_circuit::<KoalaBear, 1>(&circuit, &[], &[], ConstraintProfile::Standard)
+                .unwrap();
+            let verifier = prepared.verifier();
+            for _ in 0..8 {
+                let proof = prepared.prove(&traces).unwrap();
+                // The deadlock this guards against is reached through the batch prover's
+                // parallel loop over several tables; a one-table proof would not reach it.
+                assert!(proof.proof.opened_values.instances.len() > 1);
+                verifier.verify(&proof, &[]).unwrap();
+            }
+        });
+    });
 }
 
 #[test]
